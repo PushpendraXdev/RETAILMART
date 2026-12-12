@@ -1,1 +1,286 @@
 
+-- =========================================================
+-- RETAILMART: TASK 1 - STAGING AND REJECT PROCESSING
+-- RAW TABLES WILL NOT BE MODIFIED
+-- =========================================================
+
+
+-- 1. CREATE STAGING TABLE
+
+CREATE TABLE STG_SALES (
+    RAW_ROW_ID       VARCHAR2(18),
+    BILLID           VARCHAR2(500),
+    BILLDATE_RAW     VARCHAR2(500),
+    BILLDATE         DATE,
+    STOREID          VARCHAR2(500),
+    CUSTOMERID       VARCHAR2(500),
+    PRODUCTID_RAW    VARCHAR2(500),
+    PRODUCTID        VARCHAR2(20),
+    QTY_RAW          VARCHAR2(500),
+    QTY              NUMBER,
+    UNITPRICE_RAW    VARCHAR2(500),
+    UNITPRICE        NUMBER(12,2),
+    DISCOUNT_RAW     VARCHAR2(500),
+    DISCOUNT         NUMBER(8,4),
+    SOURCE_FILE      VARCHAR2(100),
+    DUPLICATE_RANK   NUMBER,
+    VALIDATION_STATUS VARCHAR2(10),
+    REJECT_REASON    VARCHAR2(2000)
+);
+
+
+-- 2. TRANSFORM AND VALIDATE ALL RAW SALES RECORDS
+
+INSERT INTO STG_SALES (
+    RAW_ROW_ID,
+    BILLID,
+    BILLDATE_RAW,
+    BILLDATE,
+    STOREID,
+    CUSTOMERID,
+    PRODUCTID_RAW,
+    PRODUCTID,
+    QTY_RAW,
+    QTY,
+    UNITPRICE_RAW,
+    UNITPRICE,
+    DISCOUNT_RAW,
+    DISCOUNT,
+    SOURCE_FILE,
+    DUPLICATE_RANK,
+    VALIDATION_STATUS,
+    REJECT_REASON
+)
+
+WITH BASE AS (
+    SELECT
+        ROWIDTOCHAR(s.ROWID) AS RAW_ROW_ID,
+        s.BILLID,
+        s.BILLDATE,
+        s.STOREID,
+        s.CUSTOMERID,
+        s.PRODUCTID,
+        s.QTY,
+        s.UNITPRICE,
+        s.DISCOUNT,
+        s.SOURCE_FILE,
+
+        REGEXP_SUBSTR(s.PRODUCTID, 'P[0-9]{3}', 1, 1)
+            AS CLEAN_PRODUCT_ID,
+
+        ROW_NUMBER() OVER (
+            PARTITION BY
+                s.BILLID,
+                s.BILLDATE,
+                s.STOREID,
+                s.CUSTOMERID,
+                s.PRODUCTID,
+                s.QTY,
+                s.UNITPRICE,
+                s.DISCOUNT,
+                s.SOURCE_FILE
+            ORDER BY s.ROWID
+        ) AS DUPLICATE_RANK
+
+    FROM RAW_SALES s
+),
+
+TYPED AS (
+    SELECT
+        b.*,
+
+        CASE
+            WHEN REGEXP_LIKE(TRIM(BILLDATE),
+                 '^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+            THEN
+                CASE
+                    WHEN VALIDATE_CONVERSION(
+                        TRIM(BILLDATE) AS DATE, 'YYYY-MM-DD'
+                    ) = 1
+                    THEN TO_DATE(TRIM(BILLDATE), 'YYYY-MM-DD')
+                END
+
+            WHEN REGEXP_LIKE(TRIM(BILLDATE),
+                 '^[0-9]{2}/[0-9]{2}/[0-9]{4}$')
+            THEN
+                CASE
+                    WHEN VALIDATE_CONVERSION(
+                        TRIM(BILLDATE) AS DATE, 'DD/MM/YYYY'
+                    ) = 1
+                    THEN TO_DATE(TRIM(BILLDATE), 'DD/MM/YYYY')
+                END
+        END AS CLEAN_BILLDATE,
+
+        CASE
+            WHEN VALIDATE_CONVERSION(TRIM(QTY) AS NUMBER) = 1
+            THEN TO_NUMBER(TRIM(QTY))
+        END AS CLEAN_QTY,
+
+        CASE
+            WHEN VALIDATE_CONVERSION(TRIM(UNITPRICE) AS NUMBER) = 1
+            THEN TO_NUMBER(TRIM(UNITPRICE))
+        END AS CLEAN_UNITPRICE,
+
+        CASE
+            WHEN VALIDATE_CONVERSION(TRIM(DISCOUNT) AS NUMBER) = 1
+            THEN TO_NUMBER(TRIM(DISCOUNT))
+        END AS CLEAN_DISCOUNT
+
+    FROM BASE b
+),
+
+CHECKED AS (
+    SELECT
+        t.*,
+
+        RTRIM(
+            CASE WHEN BILLID IS NULL
+                THEN 'MISSING_BILLID; ' END ||
+
+            CASE WHEN CLEAN_BILLDATE IS NULL
+                THEN 'INVALID_BILLDATE; ' END ||
+
+            CASE WHEN STOREID IS NULL OR NOT EXISTS (
+                SELECT 1 FROM RAW_STORES st
+                WHERE st.STOREID = t.STOREID
+            )
+                THEN 'INVALID_STOREID; ' END ||
+
+            CASE WHEN CUSTOMERID IS NULL
+                THEN 'MISSING_CUSTOMERID; '
+                WHEN NOT EXISTS (
+                    SELECT 1 FROM RAW_CUSTOMERS c
+                    WHERE c.CUSTOMERID = t.CUSTOMERID
+                )
+                THEN 'INVALID_CUSTOMERID; ' END ||
+
+            CASE WHEN CLEAN_PRODUCT_ID IS NULL OR NOT EXISTS (
+                SELECT 1 FROM RAW_PRODUCTS p
+                WHERE p.PRODUCTID = t.CLEAN_PRODUCT_ID
+            )
+                THEN 'INVALID_PRODUCTID; ' END ||
+
+            CASE WHEN CLEAN_QTY IS NULL
+                THEN 'NON_NUMERIC_QTY; '
+                WHEN CLEAN_QTY <= 0
+                THEN 'INVALID_QTY; ' END ||
+
+            CASE WHEN CLEAN_UNITPRICE IS NULL
+                THEN 'NON_NUMERIC_UNITPRICE; '
+                WHEN CLEAN_UNITPRICE <= 0
+                THEN 'INVALID_UNITPRICE; ' END ||
+
+            CASE WHEN CLEAN_DISCOUNT IS NULL
+                THEN 'NON_NUMERIC_DISCOUNT; '
+                WHEN CLEAN_DISCOUNT < 0 OR CLEAN_DISCOUNT > 1
+                THEN 'INVALID_DISCOUNT; ' END ||
+
+            CASE WHEN DUPLICATE_RANK > 1
+                THEN 'EXACT_DUPLICATE; ' END,
+
+            '; '
+        ) AS FINAL_REJECT_REASON
+
+    FROM TYPED t
+)
+
+SELECT
+    RAW_ROW_ID,
+    BILLID,
+    BILLDATE,
+    CLEAN_BILLDATE,
+    STOREID,
+    CUSTOMERID,
+    PRODUCTID,
+    CLEAN_PRODUCT_ID,
+    QTY,
+    CLEAN_QTY,
+    UNITPRICE,
+    CLEAN_UNITPRICE,
+    DISCOUNT,
+    CLEAN_DISCOUNT,
+    SOURCE_FILE,
+    DUPLICATE_RANK,
+
+    CASE
+        WHEN FINAL_REJECT_REASON IS NULL THEN 'VALID'
+        ELSE 'REJECT'
+    END,
+
+    FINAL_REJECT_REASON
+
+FROM CHECKED;
+
+
+COMMIT;
+
+
+-- 3. CREATE REJECT TABLE
+
+CREATE TABLE REJECT_SALES AS
+SELECT *
+FROM STG_SALES
+WHERE VALIDATION_STATUS = 'REJECT';
+
+
+-- 4. SHOW LOAD SUMMARY
+
+PROMPT ===== STAGING LOAD SUMMARY =====
+
+SELECT
+    VALIDATION_STATUS,
+    COUNT(*) AS TOTAL_RECORDS
+FROM STG_SALES
+GROUP BY VALIDATION_STATUS
+ORDER BY VALIDATION_STATUS;
+
+
+-- 5. SHOW REJECTION REASONS
+
+PROMPT ===== REJECTION REASON SUMMARY =====
+
+SELECT
+    REJECT_REASON,
+    COUNT(*) AS TOTAL_RECORDS
+FROM REJECT_SALES
+GROUP BY REJECT_REASON
+ORDER BY TOTAL_RECORDS DESC;
+
+
+-- 6. RECONCILIATION
+
+PROMPT ===== RECONCILIATION =====
+
+SELECT
+    (SELECT COUNT(*) FROM RAW_SALES) AS RAW_TOTAL,
+
+    (SELECT COUNT(*) FROM STG_SALES) AS STAGING_TOTAL,
+
+    (SELECT COUNT(*) FROM REJECT_SALES) AS REJECT_TOTAL,
+
+    (SELECT COUNT(*) FROM STG_SALES
+     WHERE VALIDATION_STATUS = 'VALID') AS VALID_TOTAL,
+
+    (SELECT COUNT(*) FROM STG_SALES
+     WHERE VALIDATION_STATUS = 'VALID')
+    +
+    (SELECT COUNT(*) FROM REJECT_SALES) AS RECONCILED_TOTAL
+
+FROM DUAL;
+
+
+-- 7. CHECK EXTRACTED PRODUCT IDS
+
+PROMPT ===== PRODUCT ID TRANSFORMATION SAMPLE =====
+
+SELECT
+    PRODUCTID_RAW,
+    PRODUCTID,
+    VALIDATION_STATUS,
+    REJECT_REASON
+FROM STG_SALES
+WHERE PRODUCTID_RAW LIKE '%P054%'
+FETCH FIRST 5 ROWS ONLY;
+
+
+PROMPT ===== TASK 1 STAGING PROCESS COMPLETED =====
